@@ -1,231 +1,28 @@
 /**
- * Describe Image Extension
+ * Screen Capture Extension (formerly Describe Image)
  *
- * Adds a `describe_image` tool that lets the agent analyze images
- * through Gemini 2.5 Flash (multimodal) via OpenRouter, without
- * switching the conversation model away from DeepSeek.
+ * Provides a `capture_screen` tool for Hyprland screenshots.
  *
- * Flow:
- *   1. Agent reads an image path (screenshot, diagram, UI mockup, etc.)
- *   2. Extension reads the file, base64-encodes it
- *   3. Sends to Gemini 2.5 Flash via OpenRouter API
- *   4. Returns the description as text to the conversation model
- *
- * Requirements:
- *   - OpenRouter configured in auth.json
- *   - google/gemini-2.5-flash accessible through OpenRouter
+ * Image analysis is NATIVE: the agent is multimodal, so images are viewed
+ * by reading the file with the `read` tool — no external vision model,
+ * no OpenRouter cost. The old `describe_image` tool (Gemini proxy) was
+ * removed for this reason (2026-11).
  *
  * Usage:
- *   The agent calls describe_image() automatically when it needs to
- *   analyze an image. No user-facing commands.
+ *   The agent calls capture_screen() when it needs to see the screen,
+ *   then reads the returned path with `read`.
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { readFileSync, existsSync, mkdirSync } from "node:fs";
-import { extname, resolve, dirname } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execSync } from "node:child_process";
 
-const MIME_MAP: Record<string, string> = {
-	png: "image/png",
-	jpg: "image/jpeg",
-	jpeg: "image/jpeg",
-	webp: "image/webp",
-	gif: "image/gif",
-	bmp: "image/bmp",
-};
-
-const SUPPORTED_FORMATS = Object.keys(MIME_MAP).join(", ");
-
 export default function (pi: ExtensionAPI) {
-	pi.registerTool({
-		name: "describe_image",
-		label: "Describe Image",
-		description:
-			"Analyze an image file and return a detailed description. " +
-			`Supports: ${SUPPORTED_FORMATS}. ` +
-			"Uses Gemini 2.5 Flash via OpenRouter — does not affect the conversation model. " +
-			"Call this when you need to understand a screenshot, diagram, UI mockup, or any image.",
-		parameters: Type.Object({
-			path: Type.String({
-				description: "Path to the image file (absolute or relative to cwd)",
-			}),
-			prompt: Type.Optional(
-				Type.String({
-					description:
-						"Optional specific question about the image. " +
-						'Examples: "What error message is shown?", "Describe the UI layout", "Read the text in this screenshot". ' +
-						'Default: "Describe this image in detail"',
-				}),
-			),
-		}),
-
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-			const imagePath = resolve(params.path);
-			const question = params.prompt || "Describe this image in detail";
-
-			// --- Validate file ---
-			if (!existsSync(imagePath)) {
-				return {
-					content: [{ type: "text", text: `Error: File not found: ${imagePath}` }],
-					details: {},
-				};
-			}
-
-			const ext = extname(imagePath).toLowerCase().slice(1);
-			const mime = MIME_MAP[ext];
-			if (!mime) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Error: Unsupported format '.${ext}'. Supported: ${SUPPORTED_FORMATS}`,
-						},
-					],
-					details: {},
-				};
-			}
-
-			// --- Read and encode ---
-			let buffer: Buffer;
-			try {
-				buffer = readFileSync(imagePath);
-			} catch (err) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Error reading file: ${err instanceof Error ? err.message : String(err)}`,
-						},
-					],
-					details: {},
-				};
-			}
-
-			const base64 = buffer.toString("base64");
-			const dataUrl = `data:${mime};base64,${base64}`;
-
-			// --- Read OpenRouter API key directly from auth file ---
-			let apiKey: string;
-			try {
-				const authPath = join(homedir(), ".pi", "agent", "auth.json");
-				const authRaw = readFileSync(authPath, "utf-8");
-				const authData = JSON.parse(authRaw);
-				apiKey = authData.openrouter?.key;
-				if (!apiKey) {
-					return {
-						content: [{ type: "text", text: "Error: OpenRouter API key not found in auth.json" }],
-						details: {},
-					};
-				}
-			} catch (err) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Error reading auth.json: ${err instanceof Error ? err.message : String(err)}`,
-						},
-					],
-					details: {},
-				};
-			}
-
-			// --- Build content array ---
-			const contentParts: Array<{ type: string; text?: string; image_url?: { url: string } }> = [
-				{ type: "text", text: question },
-				{ type: "image_url" as const, image_url: { url: dataUrl } },
-			];
-
-			// --- Call OpenRouter ---
-			let response: Response;
-			try {
-				response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-					method: "POST",
-					headers: {
-						"Content-Type": "application/json",
-						Authorization: `Bearer ${apiKey}`,
-						"HTTP-Referer": "https://pi.dev",
-						"X-Title": "pi-agent",
-					},
-					body: JSON.stringify({
-						model: "google/gemini-2.5-flash",
-						messages: [
-							{
-								role: "user",
-								content: contentParts,
-							},
-						],
-						max_tokens: 4096,
-					}),
-					signal,
-				});
-			} catch (err) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Network error calling Gemini: ${err instanceof Error ? err.message : String(err)}`,
-						},
-					],
-					details: {},
-				};
-			}
-
-			if (!response.ok) {
-				const errBody = await response.text().catch(() => "unknown");
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Gemini API error (${response.status}): ${errBody.slice(0, 2000)}`,
-						},
-					],
-					details: {},
-				};
-			}
-
-			let result: any;
-			try {
-				result = await response.json();
-			} catch (err) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: `Failed to parse Gemini response: ${err instanceof Error ? err.message : String(err)}`,
-						},
-					],
-					details: {},
-				};
-			}
-
-			const description =
-				result.choices?.[0]?.message?.content || "No description returned.";
-			const usage = result.usage || {};
-			const model_ = result.model || "google/gemini-2.5-flash";
-
-			// Log cost for transparency
-			const costInfo = usage.total_cost
-				? ` (cost: $${(usage.total_cost as number).toFixed(6)})`
-				: "";
-
-			// Add a summary header with metadata, then the full description
-			const fullText = `[Image description via ${model_}${costInfo}]\n\n${description}`;
-
-			return {
-				content: [{ type: "text", text: fullText }],
-				details: {
-					model: model_,
-					usage,
-					imagePath,
-				},
-			};
-		},
-	});
-
-		function findWindow(query: string): { x: number; y: number; w: number; h: number; title: string; cls: string } | null {
+	function findWindow(query: string): { x: number; y: number; w: number; h: number; title: string; cls: string } | null {
 		try {
 			const out = execSync("hyprctl clients -j", { timeout: 5000, encoding: "utf-8" });
 			const clients = JSON.parse(out);
@@ -253,15 +50,16 @@ export default function (pi: ExtensionAPI) {
 			return false;
 		}
 	}
-	pi.registerTool({
 
+	pi.registerTool({
 		name: "capture_screen",
 		label: "Capture Screen",
 		description:
 			"Capture a screenshot of the screen, window, or active window. " +
 			"Uses hyprshot + grim on Hyprland. Saves to ~/Pictures/Screenshots/ by default. " +
 			"Returns the path to the saved image. " +
-			"Use this when you need to see what's on screen, then pass the path to describe_image.",
+			"IMPORTANT: after capturing, view the image by reading the path with the read tool — " +
+			"the agent is multimodal, no external vision model is needed.",
 		parameters: Type.Object({
 			mode: Type.Optional(
 				Type.Enum({
@@ -348,7 +146,7 @@ export default function (pi: ExtensionAPI) {
 							text:
 								`Screenshot of "${win.cls}" (${win.title}) saved to ${filePath}` +
 								` (${(stat.size / 1024).toFixed(0)}KB). ` +
-								"Pass this path to describe_image to analyze it.",
+								"Read this path with the read tool to view it.",
 						},
 					],
 					details: {
@@ -405,7 +203,7 @@ export default function (pi: ExtensionAPI) {
 						type: "text",
 						text:
 							`Screenshot saved to ${filePath} (${(stat.size / 1024).toFixed(0)}KB). ` +
-							"Pass this path to describe_image to analyze it.",
+							"Read this path with the read tool to view it.",
 					},
 				],
 				details: {
@@ -419,6 +217,6 @@ export default function (pi: ExtensionAPI) {
 
 	// Notify on load
 	pi.on("session_start", async (_event, ctx) => {
-		ctx.ui.notify("describe_image + capture_screen tools loaded — I can see your screen", "info");
+		ctx.ui.notify("capture_screen loaded — images are viewed natively via read (no vision proxy)", "info");
 	});
 }
