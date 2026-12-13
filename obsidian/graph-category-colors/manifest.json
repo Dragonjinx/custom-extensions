@@ -1,9 +1,9 @@
 {
 	"id": "graph-category-colors",
 	"name": "Graph Category Colors",
-	"version": "1.0.0",
+	"version": "1.1.0",
 	"minAppVersion": "1.0.0",
-	"description": "Auto-color graph nodes by category prefix. Files named 'category.*.md' share a color in the graph view.",
+	"description": "Color graph nodes by category prefix and optionally show only the final dot-delimited label segment.",
 	"author": "pi-agent",
 	"isDesktopOnly": false
 }

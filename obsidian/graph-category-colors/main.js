@@ -3,6 +3,7 @@ const { Plugin, Notice } = require('obsidian');
 // Rainbow gradient — categories sorted alphabetically get evenly-spaced hues
 const HUE_START = 0, HUE_END = 360;
 const HOMEPAGE_COLOR = { a: 1, rgb: 0xffffff };
+const LEAF_ONLY_LABELS = true;
 
 // Heatmap: file-age based cues.
 // Age fades a node in TWO orthogonal axes:
@@ -50,12 +51,21 @@ function getCategoryPrefix(fp) {
 	return n.includes('.') ? n.split('.')[0] : n;
 }
 
+/** Final dot-delimited filename segment, without the Markdown extension. */
+function getLeafLabel(fp) {
+	if (typeof fp !== 'string' || !fp.endsWith('.md')) return null;
+	const basename = fp.slice(fp.lastIndexOf('/') + 1, -3);
+	return basename.split('.').at(-1) || basename;
+}
+
 module.exports = class GraphCategoryColorsPlugin extends Plugin {
 	async onload() {
 		this.categoryColors = new Map(); // fp → { a: int, rgb: int }
 		this._patched = new WeakSet();    // renderers with active prerender hook
 		this._preCleanups = [];           // cleanup fns for prerender hooks
 		this._hoverHooked = new WeakSet(); // renderers with onNodeHover wrapper
+		this._labelPrototypes = new Map(); // node prototype → original getDisplayText
+		this.leafLabelsEnabled = LEAF_ONLY_LABELS;
 		this._origLineHL = null;          // original colors.lineHighlight
 		this._origArrow = null;           // original colors.arrow
 
@@ -74,6 +84,17 @@ module.exports = class GraphCategoryColorsPlugin extends Plugin {
 			name: 'Refresh graph category colors',
 			callback: async () => { await this.rebuild(); new Notice('Graph colors refreshed'); },
 		});
+
+		this.addCommand({
+			id: 'toggle-leaf-only-labels',
+			name: 'Toggle leaf-only graph labels',
+			callback: () => {
+				this.leafLabelsEnabled = !this.leafLabelsEnabled;
+				if (this.leafLabelsEnabled) this.applyToGraphs();
+				else this.restoreGraphLabels();
+				new Notice(`Leaf-only graph labels ${this.leafLabelsEnabled ? 'enabled' : 'disabled'}`);
+			},
+		});
 	}
 
 	onunload() {
@@ -81,6 +102,7 @@ module.exports = class GraphCategoryColorsPlugin extends Plugin {
 		this._preCleanups = [];
 		this._patched = new WeakSet();
 		this._hoverHooked = new WeakSet();
+		this.restoreGraphLabels();
 		this.restoreGraphs();
 		this.cleanupFileExplorerStyles();
 	}
@@ -211,6 +233,68 @@ module.exports = class GraphCategoryColorsPlugin extends Plugin {
 		return count > 0;
 	}
 
+	_getRendererNodes(renderer) {
+		const nodes = renderer?.nodes;
+		if (!nodes) return [];
+		if (nodes instanceof Map) return Array.from(nodes.values());
+		if (typeof nodes[Symbol.iterator] === 'function') return Array.from(nodes);
+		return [];
+	}
+
+	/** Patch graph display text without changing node ids or file paths. */
+	_applyGraphLabels(renderer) {
+		if (!this.leafLabelsEnabled) return false;
+
+		let changed = false;
+		for (const node of this._getRendererNodes(renderer)) {
+			if (!node) continue;
+
+			const proto = Object.getPrototypeOf(node);
+			if (proto && typeof proto.getDisplayText === 'function' && !this._labelPrototypes.has(proto)) {
+				const originalGetDisplayText = proto.getDisplayText;
+				proto.getDisplayText = function() {
+					return getLeafLabel(this.id) ?? originalGetDisplayText.call(this);
+				};
+				this._labelPrototypes.set(proto, originalGetDisplayText);
+			}
+
+			const label = getLeafLabel(node.id);
+			if (label && node.text && node.text.text !== label) {
+				node.text.text = label;
+				changed = true;
+			}
+		}
+
+		if (changed && typeof renderer.changed === 'function') renderer.changed();
+		return changed;
+	}
+
+	restoreGraphLabels() {
+		for (const [proto, originalGetDisplayText] of this._labelPrototypes) {
+			proto.getDisplayText = originalGetDisplayText;
+		}
+		this._labelPrototypes.clear();
+
+		for (const viewType of ['graph', 'localgraph']) {
+			this.app.workspace.getLeavesOfType(viewType).forEach((leaf) => {
+				const renderer = leaf.view?.dataEngine?.renderer;
+				if (!renderer) return;
+
+				let changed = false;
+				for (const node of this._getRendererNodes(renderer)) {
+					if (!node?.text || typeof node.getDisplayText !== 'function') continue;
+					const label = node.getDisplayText();
+					if (node.text.text !== label) {
+						node.text.text = label;
+						changed = true;
+					}
+				}
+				if (changed && typeof renderer.changed === 'function') renderer.changed();
+				if (renderer.renderCallback) renderer.renderCallback();
+			});
+		}
+	}
+
 	/** 
 	 * When a node is hovered, override renderer.colors (lineHighlight + arrow)
 	 * to the hovered node's color. The renderer reads these every frame,
@@ -307,6 +391,7 @@ module.exports = class GraphCategoryColorsPlugin extends Plugin {
 		}
 
 		this._applyColors(renderer);
+		this._applyGraphLabels(renderer);
 		if (renderer.renderCallback) renderer.renderCallback();
 	}
 
